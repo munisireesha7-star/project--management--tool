@@ -1,3 +1,4 @@
+import os
 from flask import Flask, request, redirect, session
 from werkzeug.security import generate_password_hash, check_password_hash
 import sqlite3
@@ -5,8 +6,7 @@ from html import escape
 from datetime import date
 
 app = Flask(__name__)
-app.secret_key = "taskflow-development-secret-key"
-
+app.secret_key = os.environ.get("SECRET_KEY", "local-development-only-key")
 DB_NAME = "taskflow.db"
 STATUSES = ["To Do", "In Progress", "Completed"]
 PRIORITIES = ["Low", "Medium", "High"]
@@ -121,6 +121,8 @@ def init_db():
 
     conn.commit()
     conn.close()
+# Initialize database when the application starts
+init_db()
 
 
 def page(content):
@@ -846,4 +848,8 @@ def add_member(project_id):
 
 if __name__ == "__main__":
     init_db()
-    app.run(debug=True)
+    app.run(
+    host="0.0.0.0",
+    port=int(os.environ.get("PORT", 5000)),
+    debug=False
+)
