@@ -8,4 +8,4 @@ __pycache__/
 app_backup.py
 venv/
 .venv/
-.DS_Store
+.DS_Storebackup_app.py 

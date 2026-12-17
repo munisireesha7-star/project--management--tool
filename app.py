@@ -1,7 +1,16 @@
 import os
+import re
 from flask import Flask, request, redirect, session
 from werkzeug.security import generate_password_hash, check_password_hash
 import sqlite3
+try:
+    import psycopg
+    from psycopg.rows import dict_row
+    DB_INTEGRITY_ERRORS = (sqlite3.IntegrityError, psycopg.IntegrityError)
+except ImportError:
+    psycopg = None
+    dict_row = None
+    DB_INTEGRITY_ERRORS = (sqlite3.IntegrityError,)
 from html import escape
 from datetime import date
 
@@ -12,99 +21,126 @@ STATUSES = ["To Do", "In Progress", "Completed"]
 PRIORITIES = ["Low", "Medium", "High"]
 
 
+class DatabaseConnection:
+    """Adapter for shared SQLite/PostgreSQL queries."""
+    def __init__(self, connection, is_postgres=False):
+        self.connection = connection
+        self.is_postgres = is_postgres
+
+    def execute(self, sql, params=()):
+        if self.is_postgres:
+            query = sql.replace("?", "%s")
+            if query.lstrip().upper().startswith("INSERT OR IGNORE"):
+                query = re.sub(r"^\s*INSERT OR IGNORE", "INSERT", query,
+                               count=1, flags=re.IGNORECASE)
+                query = query.rstrip().rstrip(";") + " ON CONFLICT DO NOTHING"
+            return self.connection.execute(query, params)
+        return self.connection.execute(sql, params)
+
+    def commit(self):
+        return self.connection.commit()
+
+    def close(self):
+        return self.connection.close()
+
+
 def get_db():
-    conn = sqlite3.connect(DB_NAME)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    return conn
+    database_url = os.environ.get("DATABASE_URL")
+    if database_url:
+        if psycopg is None:
+            raise RuntimeError(
+                "PostgreSQL driver is missing. Install dependencies from requirements.txt."
+            )
+        connection = psycopg.connect(database_url, row_factory=dict_row)
+        return DatabaseConnection(connection, is_postgres=True)
+    connection = sqlite3.connect(DB_NAME)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA foreign_keys = ON")
+    return DatabaseConnection(connection)
 
 
 def init_db():
-    """Create tables and safely add new columns to an existing database."""
+    """Create tables in Neon PostgreSQL or local SQLite."""
+    database_url = os.environ.get("DATABASE_URL")
     conn = get_db()
 
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS users (
+    if database_url:
+        conn.execute("""CREATE TABLE IF NOT EXISTS users (
+            id BIGSERIAL PRIMARY KEY, username TEXT UNIQUE NOT NULL,
+            password TEXT NOT NULL)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS projects (
+            id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL, description TEXT,
+            owner_id BIGINT, owner TEXT)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS tasks (
+            id BIGSERIAL PRIMARY KEY, project_id BIGINT NOT NULL,
+            title TEXT NOT NULL, description TEXT, assigned_to TEXT,
+            priority TEXT DEFAULT 'Medium', status TEXT DEFAULT 'To Do',
+            due_date TEXT)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS comments (
+            id BIGSERIAL PRIMARY KEY, task_id BIGINT NOT NULL,
+            username TEXT NOT NULL, comment TEXT NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS project_members (
+            id BIGSERIAL PRIMARY KEY, project_id BIGINT NOT NULL,
+            user_id BIGINT NOT NULL, role TEXT DEFAULT 'Member',
+            UNIQUE(project_id, user_id))""")
+
+        conn.execute("ALTER TABLE projects ADD COLUMN IF NOT EXISTS owner_id BIGINT")
+        conn.execute("ALTER TABLE projects ADD COLUMN IF NOT EXISTS owner TEXT")
+        conn.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS priority TEXT DEFAULT 'Medium'")
+        conn.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'To Do'")
+        conn.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS assigned_to TEXT")
+        conn.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS due_date TEXT")
+    else:
+        conn.execute("""CREATE TABLE IF NOT EXISTS users (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            username TEXT UNIQUE NOT NULL,
-            password TEXT NOT NULL
-        )
-    """)
+            username TEXT UNIQUE NOT NULL, password TEXT NOT NULL)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS projects (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
+            description TEXT, owner_id INTEGER, owner TEXT)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS tasks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER NOT NULL,
+            title TEXT NOT NULL, description TEXT, assigned_to TEXT,
+            priority TEXT DEFAULT 'Medium', status TEXT DEFAULT 'To Do',
+            due_date TEXT)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS comments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER NOT NULL,
+            username TEXT NOT NULL, comment TEXT NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS project_members (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL, role TEXT DEFAULT 'Member',
+            UNIQUE(project_id, user_id))""")
 
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS projects (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL,
-            description TEXT,
-            owner_id INTEGER,
-            owner TEXT
-        )
-    """)
+        project_columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(projects)")
+        }
+        if "owner_id" not in project_columns:
+            conn.execute("ALTER TABLE projects ADD COLUMN owner_id INTEGER")
+        if "owner" not in project_columns:
+            conn.execute("ALTER TABLE projects ADD COLUMN owner TEXT")
 
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS tasks (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            project_id INTEGER NOT NULL,
-            title TEXT NOT NULL,
-            description TEXT,
-            assigned_to TEXT,
-            priority TEXT DEFAULT 'Medium',
-            status TEXT DEFAULT 'To Do'
-        )
-    """)
+        task_columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(tasks)")
+        }
+        if "priority" not in task_columns:
+            conn.execute("ALTER TABLE tasks ADD COLUMN priority TEXT DEFAULT 'Medium'")
+        if "status" not in task_columns:
+            conn.execute("ALTER TABLE tasks ADD COLUMN status TEXT DEFAULT 'To Do'")
+        if "assigned_to" not in task_columns:
+            conn.execute("ALTER TABLE tasks ADD COLUMN assigned_to TEXT")
+        if "due_date" not in task_columns:
+            conn.execute("ALTER TABLE tasks ADD COLUMN due_date TEXT")
 
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS comments (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            task_id INTEGER NOT NULL,
-            username TEXT NOT NULL,
-            comment TEXT NOT NULL,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
-
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS project_members (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            project_id INTEGER NOT NULL,
-            user_id INTEGER NOT NULL,
-            role TEXT DEFAULT 'Member',
-            UNIQUE(project_id, user_id)
-        )
-    """)
-
-    # Safe migrations: add columns only when they are missing.
-    project_columns = {
-        row["name"] for row in conn.execute("PRAGMA table_info(projects)")
-    }
-    if "owner_id" not in project_columns:
-        conn.execute("ALTER TABLE projects ADD COLUMN owner_id INTEGER")
-    if "owner" not in project_columns:
-        conn.execute("ALTER TABLE projects ADD COLUMN owner TEXT")
-
-    task_columns = {
-        row["name"] for row in conn.execute("PRAGMA table_info(tasks)")
-    }
-    if "priority" not in task_columns:
-        conn.execute("ALTER TABLE tasks ADD COLUMN priority TEXT DEFAULT 'Medium'")
-    if "status" not in task_columns:
-        conn.execute("ALTER TABLE tasks ADD COLUMN status TEXT DEFAULT 'To Do'")
-    if "assigned_to" not in task_columns:
-        conn.execute("ALTER TABLE tasks ADD COLUMN assigned_to TEXT")
-    if "due_date" not in task_columns:
-        conn.execute("ALTER TABLE tasks ADD COLUMN due_date TEXT")
-
-    # Restore owner membership for older projects where the owner can be identified.
+    # Restore owner membership for older projects.
     old_projects = conn.execute(
         "SELECT id, owner_id, owner FROM projects"
     ).fetchall()
-
     for project in old_projects:
         owner_id = project["owner_id"]
         if owner_id is None and project["owner"]:
             user = conn.execute(
-                "SELECT id FROM users WHERE username = ?",
-                (project["owner"],)
+                "SELECT id FROM users WHERE username = ?", (project["owner"],)
             ).fetchone()
             if user:
                 owner_id = user["id"]
@@ -112,7 +148,6 @@ def init_db():
                     "UPDATE projects SET owner_id = ? WHERE id = ?",
                     (owner_id, project["id"])
                 )
-
         if owner_id is not None:
             conn.execute("""
                 INSERT OR IGNORE INTO project_members (project_id, user_id, role)
@@ -121,6 +156,8 @@ def init_db():
 
     conn.commit()
     conn.close()
+
+
 # Initialize database when the application starts
 init_db()
 
@@ -334,7 +371,7 @@ def register():
                 (username, generate_password_hash(password))
             )
             conn.commit()
-        except sqlite3.IntegrityError:
+        except DB_INTEGRITY_ERRORS:
             conn.close()
             return "Username already exists. <a href='/register'>Try again</a>"
         conn.close()
@@ -487,11 +524,17 @@ def create_project():
     description = request.form.get("description", "").strip()
     if name:
         conn = get_db()
-        cursor = conn.execute("""
+        insert_sql = """
             INSERT INTO projects (name, description, owner_id, owner)
             VALUES (?, ?, ?, ?)
-        """, (name, description, session["user_id"], session["username"]))
-        project_id = cursor.lastrowid
+        """
+        if os.environ.get("DATABASE_URL"):
+            insert_sql += " RETURNING id"
+        cursor = conn.execute(
+            insert_sql,
+            (name, description, session["user_id"], session["username"])
+        )
+        project_id = cursor.fetchone()["id"] if os.environ.get("DATABASE_URL") else cursor.lastrowid
         conn.execute("""
             INSERT OR IGNORE INTO project_members (project_id, user_id, role)
             VALUES (?, ?, 'Owner')
